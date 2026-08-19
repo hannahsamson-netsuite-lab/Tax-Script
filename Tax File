@@ -1,0 +1,324 @@
+/**
+ * @NApiVersion 2.1
+ * @NScriptType UserEventScript
+ *
+ * Line-Level SuiteTax Exemption
+ *
+ * Custom item line fields:
+ *   custcol_tax_exempt         = Make Tax Exempt
+ *   custcol_tax_exempt_reason  = Tax Exempt Use-Case
+ *
+ * Intended deployments:
+ *   - Estimate / Quote
+ *   - Sales Order
+ *   - Invoice
+ *
+ * IMPORTANT:
+ *   - Test in Sandbox / non-production before production deployment.
+ *   - This script intentionally refreshes SuiteTax before applying line-level
+ *     exemptions, so prior unrelated manual Tax Details overrides may be lost.
+ */
+
+define([
+    'N/record',
+    'N/runtime',
+    'N/error',
+    'N/log'
+], (
+    record,
+    runtime,
+    error,
+    log
+) => {
+
+    const FLD_EXEMPT = 'custcol_tax_exempt';
+    const FLD_REASON = 'custcol_tax_exempt_reason';
+
+    const SUBLIST_ITEM = 'item';
+    const SUBLIST_TAX = 'taxdetails';
+
+    const FLD_TAX_REF = 'taxdetailsreference';
+    const FLD_OVERRIDE = 'taxdetailsoverride';
+
+    /**
+     * Require an exemption reason whenever a line is marked exempt.
+     */
+    const beforeSubmit = (context) => {
+        const allowedTypes = [
+            context.UserEventType.CREATE,
+            context.UserEventType.EDIT
+        ];
+
+        if (!allowedTypes.includes(context.type)) {
+            return;
+        }
+
+        const rec = context.newRecord;
+        const lineCount = rec.getLineCount({
+            sublistId: SUBLIST_ITEM
+        });
+
+        for (let i = 0; i < lineCount; i++) {
+            const exempt = rec.getSublistValue({
+                sublistId: SUBLIST_ITEM,
+                fieldId: FLD_EXEMPT,
+                line: i
+            });
+
+            if (!exempt) {
+                continue;
+            }
+
+            const reason = rec.getSublistValue({
+                sublistId: SUBLIST_ITEM,
+                fieldId: FLD_REASON,
+                line: i
+            });
+
+            if (!reason) {
+                throw error.create({
+                    name: 'TAX_EXEMPT_REASON_REQUIRED',
+                    message:
+                        `Line ${i + 1}: Tax Exempt Use-Case is required ` +
+                        'when Make Tax Exempt is checked.',
+                    notifyOff: false
+                });
+            }
+        }
+    };
+
+    /**
+     * Refresh SuiteTax, then remove tax details belonging to exempt lines.
+     */
+    const afterSubmit = (context) => {
+        const allowedTypes = [
+            context.UserEventType.CREATE,
+            context.UserEventType.EDIT
+        ];
+
+        if (!allowedTypes.includes(context.type)) {
+            return;
+        }
+
+        /*
+         * Prevent recursion from the save performed by this User Event.
+         * A save initiated by a User Event script runs subsequent User Events
+         * with execution context USEREVENT.
+         */
+        if (runtime.executionContext === runtime.ContextType.USEREVENT) {
+            return;
+        }
+
+        const recordType = context.newRecord.type;
+        const recordId = context.newRecord.id;
+
+        try {
+            const rec = record.load({
+                type: recordType,
+                id: recordId,
+                isDynamic: true
+            });
+
+            const itemCount = rec.getLineCount({
+                sublistId: SUBLIST_ITEM
+            });
+
+            let hasExemptLines = false;
+
+            for (let i = 0; i < itemCount; i++) {
+                const exempt = rec.getSublistValue({
+                    sublistId: SUBLIST_ITEM,
+                    fieldId: FLD_EXEMPT,
+                    line: i
+                });
+
+                if (exempt) {
+                    hasExemptLines = true;
+                    break;
+                }
+            }
+
+            /*
+             * Clear a previous tax override so SuiteTax can perform
+             * a fresh engine calculation.
+             */
+            const overrideOn = rec.getValue({
+                fieldId: FLD_OVERRIDE
+            });
+
+            if (overrideOn) {
+                rec.setValue({
+                    fieldId: FLD_OVERRIDE,
+                    value: false
+                });
+            }
+
+            /*
+             * Calculate fresh SuiteTax.
+             */
+            const macros = rec.getMacros();
+
+            if (!macros || !macros.calculateTax) {
+                throw error.create({
+                    name: 'SUITETAX_CALCULATE_MACRO_NOT_AVAILABLE',
+                    message:
+                        'The SuiteTax calculateTax macro is not available for ' +
+                        `${recordType} ${recordId}.`,
+                    notifyOff: false
+                });
+            }
+
+            macros.calculateTax();
+
+            /*
+             * No exempt lines: preserve the fresh SuiteTax calculation
+             * with Tax Details Override off.
+             */
+            if (!hasExemptLines) {
+                rec.save({
+                    enableSourcing: false,
+                    ignoreMandatoryFields: false
+                });
+                return;
+            }
+
+            /*
+             * Collect current Tax Details References AFTER recalculation.
+             */
+            const exemptRefs = new Set();
+
+            for (let i = 0; i < itemCount; i++) {
+                const exempt = rec.getSublistValue({
+                    sublistId: SUBLIST_ITEM,
+                    fieldId: FLD_EXEMPT,
+                    line: i
+                });
+
+                if (!exempt) {
+                    continue;
+                }
+
+                const reason = rec.getSublistValue({
+                    sublistId: SUBLIST_ITEM,
+                    fieldId: FLD_REASON,
+                    line: i
+                });
+
+                if (!reason) {
+                    throw error.create({
+                        name: 'TAX_EXEMPT_REASON_REQUIRED',
+                        message:
+                            `Line ${i + 1}: Tax Exempt Use-Case is required.`,
+                        notifyOff: false
+                    });
+                }
+
+                const taxRef = rec.getSublistValue({
+                    sublistId: SUBLIST_ITEM,
+                    fieldId: FLD_TAX_REF,
+                    line: i
+                });
+
+                if (!taxRef) {
+                    log.audit({
+                        title: 'Tax-exempt line has no Tax Details Reference',
+                        details: {
+                            recordType,
+                            recordId,
+                            itemLine: i + 1
+                        }
+                    });
+                    continue;
+                }
+
+                exemptRefs.add(String(taxRef));
+            }
+
+            /*
+             * If exempt lines produced no tax references, save the normal
+             * SuiteTax result without enabling Tax Details Override.
+             */
+            if (exemptRefs.size === 0) {
+                rec.save({
+                    enableSourcing: false,
+                    ignoreMandatoryFields: false
+                });
+                return;
+            }
+
+            /*
+             * Enable manual SuiteTax detail override.
+             */
+            rec.setValue({
+                fieldId: FLD_OVERRIDE,
+                value: true
+            });
+
+            /*
+             * Remove every jurisdictional tax row associated with
+             * each exempt item line. Iterate backward while deleting.
+             */
+            const taxCount = rec.getLineCount({
+                sublistId: SUBLIST_TAX
+            });
+
+            let removedCount = 0;
+
+            for (let t = taxCount - 1; t >= 0; t--) {
+                const taxRef = rec.getSublistValue({
+                    sublistId: SUBLIST_TAX,
+                    fieldId: FLD_TAX_REF,
+                    line: t
+                });
+
+                if (taxRef && exemptRefs.has(String(taxRef))) {
+                    rec.removeLine({
+                        sublistId: SUBLIST_TAX,
+                        line: t,
+                        ignoreRecalc: true
+                    });
+
+                    removedCount++;
+                }
+            }
+
+            if (removedCount === 0) {
+                throw error.create({
+                    name: 'NO_EXEMPT_TAX_DETAILS_REMOVED',
+                    message:
+                        'Tax-exempt item lines were identified, but no matching ' +
+                        'SuiteTax detail rows were found.',
+                    notifyOff: false
+                });
+            }
+
+            const savedId = rec.save({
+                enableSourcing: false,
+                ignoreMandatoryFields: false
+            });
+
+            log.audit({
+                title: 'Line-Level SuiteTax Exemption Applied',
+                details: {
+                    recordType,
+                    recordId: savedId,
+                    exemptReferences: Array.from(exemptRefs),
+                    taxRowsRemoved: removedCount
+                }
+            });
+
+        } catch (e) {
+            log.error({
+                title: 'Line-Level SuiteTax Exemption Failed',
+                details: e
+            });
+
+            throw e;
+        }
+    };
+
+    return {
+        beforeSubmit,
+        afterSubmit
+    };
+});
